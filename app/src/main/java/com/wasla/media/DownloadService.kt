@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
@@ -21,35 +22,84 @@ import androidx.core.app.NotificationCompat
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
 class DownloadJob(val id: String, val url: String, val title: String, val kind: String, val quality: String,
                   val artist: String = "", val genre: String = "") {
-    enum class State { QUEUED, RUNNING, DONE, FAILED, CANCELED }
+    enum class State { QUEUED, RUNNING, PAUSED, DONE, FAILED, CANCELED }
     @Volatile var state = State.QUEUED
     @Volatile var percent = 0
     @Volatile var message = ""
     val active get() = state == State.QUEUED || state == State.RUNNING
+    /** Partial files are kept, so yt-dlp continues from where it stopped. */
+    val resumable get() = state == State.PAUSED || state == State.FAILED
+
+    fun toJson(): JSONObject = JSONObject().put("id", id).put("url", url).put("title", title).put("kind", kind)
+        .put("quality", quality).put("artist", artist).put("genre", genre)
+        .put("state", state.name).put("percent", percent).put("message", message)
+
+    companion object {
+        fun fromJson(o: JSONObject) = DownloadJob(o.getString("id"), o.getString("url"), o.getString("title"),
+            o.getString("kind"), o.getString("quality"), o.optString("artist"), o.optString("genre")).apply {
+            state = runCatching { State.valueOf(o.getString("state")) }.getOrDefault(State.PAUSED)
+            percent = o.optInt("percent")
+            message = o.optString("message")
+        }
+    }
 }
 
-/** In-process download list shown in the "قيد التنزيل" tab. Lost if the process dies. */
+/** Download list shown in the "قيد التنزيل" tab, saved to disk so it survives the app being closed or killed. */
 object Downloads {
     val jobs = CopyOnWriteArrayList<DownloadJob>()
+    private var file: File? = null
+
+    @Synchronized fun init(context: Context) {
+        if (file != null) return
+        val f = File(context.filesDir, "downloads.json").also { file = it }
+        val saved = runCatching { JSONArray(f.readText()) }.getOrNull() ?: return
+        for (n in 0 until saved.length()) {
+            val job = runCatching { DownloadJob.fromJson(saved.getJSONObject(n)) }.getOrNull() ?: continue
+            // The process died while these were waiting or downloading: show them as paused, ready to resume.
+            if (job.active) job.state = DownloadJob.State.PAUSED
+            if (job.state != DownloadJob.State.CANCELED) jobs.add(job)
+        }
+    }
+
+    @Synchronized fun save() {
+        val f = file ?: return
+        val array = JSONArray()
+        jobs.filter { it.state != DownloadJob.State.CANCELED }.forEach { array.put(it.toJson()) }
+        val tmp = File(f.parentFile, "downloads.tmp")
+        tmp.writeText(array.toString())
+        if (!tmp.renameTo(f)) { f.writeText(array.toString()); tmp.delete() }
+    }
+
     fun activeCount() = jobs.count { it.active }
-    fun clearFinished() { jobs.removeAll { !it.active } }
+    fun hasResumable() = jobs.any { it.resumable }
+    fun hasDone() = jobs.any { it.state == DownloadJob.State.DONE }
+    fun clearFinished() { jobs.removeAll { it.state == DownloadJob.State.DONE }; save() }
 }
 
 class DownloadService : Service() {
     companion object {
         const val ACTION_STATUS = "com.wasla.media.STATUS"
         const val ACTION_CANCEL = "com.wasla.media.CANCEL"
+        const val ACTION_PAUSE = "com.wasla.media.PAUSE"
+        const val ACTION_RESUME = "com.wasla.media.RESUME" // without EXTRA_ID: resume all
         const val EXTRA_MESSAGE = "message"
         const val EXTRA_LIBRARY_CHANGED = "library_changed"
         const val EXTRA_ID = "id"
         private const val CHANNEL = "wasla_downloads"
         private const val NOTIFICATION_ID = 7
+
+        fun control(context: Context, action: String, id: String?) {
+            androidx.core.content.ContextCompat.startForegroundService(context,
+                Intent(context, DownloadService::class.java).setAction(action).putExtra(EXTRA_ID, id))
+        }
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -59,6 +109,7 @@ class DownloadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        Downloads.init(this)
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, "تنزيلات وصلة", NotificationManager.IMPORTANCE_LOW)
         )
@@ -67,16 +118,21 @@ class DownloadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Every startForegroundService call must be answered with startForeground.
         startForeground(NOTIFICATION_ID, progressNotification())
-        if (intent?.action == ACTION_CANCEL) cancel(intent.getStringExtra(EXTRA_ID))
-        else intent?.getStringExtra("url")?.let { url ->
-            val job = DownloadJob(UUID.randomUUID().toString(), url,
-                intent.getStringExtra("title") ?: "مقطع جديد",
-                intent.getStringExtra("kind") ?: "video",
-                intent.getStringExtra("quality") ?: "best",
-                intent.getStringExtra("artist").orEmpty(),
-                intent.getStringExtra("genre").orEmpty())
-            Downloads.jobs.add(job)
-            changed("أضيف إلى قائمة التنزيل: ${job.title}")
+        val id = intent?.getStringExtra(EXTRA_ID)
+        when (intent?.action) {
+            ACTION_CANCEL -> cancel(id)
+            ACTION_PAUSE -> pause(id)
+            ACTION_RESUME -> resume(id)
+            else -> intent?.getStringExtra("url")?.let { url ->
+                val job = DownloadJob(UUID.randomUUID().toString(), url,
+                    intent.getStringExtra("title") ?: "مقطع جديد",
+                    intent.getStringExtra("kind") ?: "video",
+                    intent.getStringExtra("quality") ?: "best",
+                    intent.getStringExtra("artist").orEmpty(),
+                    intent.getStringExtra("genre").orEmpty())
+                Downloads.jobs.add(job)
+                changed("أضيف إلى قائمة التنزيل: ${job.title}")
+            }
         }
         pump()
         return START_NOT_STICKY
@@ -96,29 +152,61 @@ class DownloadService : Service() {
         }.also { it.start() }
     }
 
-    private fun cancel(id: String?) {
-        val job = Downloads.jobs.find { it.id == id } ?: return
+    private fun find(id: String?) = Downloads.jobs.find { it.id == id }
+
+    private fun pause(id: String?) {
+        val job = find(id) ?: return
         when (job.state) {
-            DownloadJob.State.QUEUED -> { job.state = DownloadJob.State.CANCELED; changed("أُلغي: ${job.title}") }
-            DownloadJob.State.RUNNING -> { job.state = DownloadJob.State.CANCELED; YoutubeDL.getInstance().destroyProcessById(job.id) }
+            DownloadJob.State.QUEUED -> { job.state = DownloadJob.State.PAUSED; changed("أُوقف مؤقتاً: ${job.title}") }
+            DownloadJob.State.RUNNING -> { job.state = DownloadJob.State.PAUSED; YoutubeDL.getInstance().destroyProcessById(job.id) }
             else -> Unit
         }
     }
 
+    private fun resume(id: String?) {
+        val targets = if (id == null) Downloads.jobs.filter { it.resumable } else listOfNotNull(find(id)?.takeIf { it.resumable })
+        targets.forEach { it.state = DownloadJob.State.QUEUED; it.message = "" }
+        if (targets.isNotEmpty()) changed("سيُكمل التنزيل من حيث توقف")
+    }
+
+    private fun cancel(id: String?) {
+        val job = find(id) ?: return
+        if (job.state == DownloadJob.State.RUNNING) {
+            job.state = DownloadJob.State.CANCELED // the worker deletes its files when the process stops
+            YoutubeDL.getInstance().destroyProcessById(job.id)
+        } else {
+            job.state = DownloadJob.State.CANCELED
+            discard(job)
+            changed("أُلغي: ${job.title}")
+        }
+    }
+
+    /** Deletes the job's partial files and removes it from the list. */
+    private fun discard(job: DownloadJob) {
+        val folder = LibraryStore.mediaDir(this)
+        folder.listFiles()?.filter { it.name.startsWith("${job.id}.") }?.forEach { it.delete() }
+        Downloads.jobs.remove(job)
+        Downloads.save()
+    }
+
+    private fun stopped(job: DownloadJob) = job.state == DownloadJob.State.PAUSED || job.state == DownloadJob.State.CANCELED
+
     private fun run(job: DownloadJob) {
-        if (job.state == DownloadJob.State.CANCELED) return
+        if (job.state != DownloadJob.State.QUEUED) return
         job.state = DownloadJob.State.RUNNING
-        changed("جاري تحضير: ${job.title}")
+        changed(if (job.percent > 0) "يكمل التنزيل من ${job.percent}٪: ${job.title}" else "جاري تحضير: ${job.title}")
         val folder = LibraryStore.mediaDir(this)
         val target = File(folder, if (job.kind == "audio") "${job.id}.mp3" else "${job.id}.mp4")
         try {
             ExtractorSetup.ensureCurrent(this)
             FFmpeg.getInstance().init(applicationContext)
-            if (job.state == DownloadJob.State.CANCELED) error("canceled")
+            if (stopped(job)) error("stopped")
             val request = YoutubeDLRequest(job.url)
             request.addOption("--no-playlist")
             request.addOption("--no-mtime")
             request.addOption("--restrict-filenames")
+            // Same output name on every attempt + kept .part files = yt-dlp resumes instead of starting over.
+            request.addOption("--continue")
             request.addOption("-o", File(folder, "${job.id}.%(ext)s").absolutePath)
             if (job.kind == "audio") {
                 request.addOption("-f", "bestaudio/best")
@@ -145,30 +233,31 @@ class DownloadService : Service() {
                     changed(null)
                 }
             }
-            if (job.state == DownloadJob.State.CANCELED) error("canceled")
+            if (stopped(job)) error("stopped")
             if (!target.isFile) error("لم يُعثر على الملف بعد التنزيل")
             val location = publish(target, job)
             LibraryStore.add(this, SavedMedia(job.id, job.title, job.kind, location, job.artist, job.genre))
             job.percent = 100
             job.state = DownloadJob.State.DONE
+            // Remove fragments and intermediates; the finished file was moved (or is the library file).
+            folder.listFiles()?.filter { it.name.startsWith("${job.id}.") && it != target }?.forEach { it.delete() }
             changed("اكتمل التنزيل: ${job.title}", libraryChanged = true)
             finalNotification(job, "اكتمل التنزيل: ${job.title}")
         } catch (e: Exception) {
-            if (job.state == DownloadJob.State.CANCELED) {
-                changed("أُلغي: ${job.title}")
-                return
+            when (job.state) {
+                DownloadJob.State.CANCELED -> { discard(job); changed("أُلغي: ${job.title}"); return }
+                DownloadJob.State.PAUSED -> { changed("أُوقف مؤقتاً عند ${job.percent}٪: ${job.title}"); return }
+                else -> Unit
             }
             val detail = e.message.orEmpty()
             job.message = when {
-                detail.contains("HTTP Error 403") -> "تعذّر التنزيل من يوتيوب (403). جرّب المقطع لاحقاً."
-                else -> "فشل التنزيل: ${detail.lineSequence().firstOrNull { it.isNotBlank() }?.take(140) ?: "خطأ غير معروف"}"
+                detail.contains("HTTP Error 403") -> "تعذّر التنزيل من يوتيوب (403). اضغط «استئناف» لاحقاً."
+                else -> "توقف التنزيل: ${detail.lineSequence().firstOrNull { it.isNotBlank() }?.take(140) ?: "خطأ غير معروف"}"
             }
+            // Failed jobs keep their partial files so «استئناف» continues where it stopped.
             job.state = DownloadJob.State.FAILED
             changed(job.message)
-            finalNotification(job, "فشل التنزيل: ${job.title}")
-        } finally {
-            // Remove fragments, .part files and intermediates; keep the finished file if it stayed here.
-            folder.listFiles()?.filter { it.name.startsWith("${job.id}.") && it != target }?.forEach { it.delete() }
+            finalNotification(job, "توقف التنزيل: ${job.title}")
         }
     }
 
@@ -230,6 +319,7 @@ class DownloadService : Service() {
         text.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.').take(80).ifEmpty { "wasla" }
 
     private fun changed(message: String?, libraryChanged: Boolean = false) {
+        Downloads.save()
         sendBroadcast(Intent(ACTION_STATUS).setPackage(packageName)
             .putExtra(EXTRA_MESSAGE, message).putExtra(EXTRA_LIBRARY_CHANGED, libraryChanged))
         if (Downloads.activeCount() > 0)

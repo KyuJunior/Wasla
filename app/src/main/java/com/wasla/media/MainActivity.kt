@@ -61,10 +61,11 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
+        Downloads.init(this)
         makeUi()
         acceptShare(intent)
         openTab(intent)
-        if (savedInstanceState == null) checkForUpdate(silent = true)
+        if (savedInstanceState == null) { checkForUpdate(silent = true); offerResume() }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -104,6 +105,17 @@ class MainActivity : Activity() {
     private companion object { const val PICK_FOLDER = 3 }
 
     private fun queueLabel() = Downloads.activeCount().let { if (it > 0) "قيد التنزيل ($it)" else "قيد التنزيل" }
+
+    /** On launch, offer to continue downloads that stopped when the app was closed or the phone restarted. */
+    private fun offerResume() {
+        val stopped = Downloads.jobs.count { it.resumable }
+        if (stopped == 0 || Downloads.activeCount() > 0) return
+        AlertDialog.Builder(this)
+            .setMessage("يوجد $stopped تنزيل متوقف. تكمله من حيث توقف؟")
+            .setPositiveButton("استئناف") { _, _ -> DownloadService.control(this, DownloadService.ACTION_RESUME, null) }
+            .setNegativeButton("لاحقاً", null)
+            .show()
+    }
 
     override fun onStop() {
         unregisterReceiver(receiver)
@@ -153,34 +165,44 @@ class MainActivity : Activity() {
             list.addView(text("لا توجد تنزيلات حالياً", 14, soft, false).apply { setPadding(0, dp(20), 0, 0) })
             return
         }
-        if (jobs.any { !it.active }) {
-            list.addView(button("مسح المنتهية", false) { Downloads.clearFinished(); renderQueue() },
-                LinearLayout.LayoutParams(-1, dp(42)))
+        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        if (Downloads.hasResumable()) {
+            top.addView(button("استئناف الكل", true) { DownloadService.control(this, DownloadService.ACTION_RESUME, null) },
+                LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(8) })
         }
+        if (Downloads.hasDone()) {
+            top.addView(button("مسح المكتملة", false) { Downloads.clearFinished(); renderQueue() },
+                LinearLayout.LayoutParams(0, dp(42), 1f))
+        }
+        if (top.childCount > 0) list.addView(top)
         jobs.forEach { job ->
             val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = rounded(card); setPadding(dp(15), dp(13), dp(15), dp(13)) }
             box.addView(text(job.title, 15, Color.WHITE, true))
             val kindLabel = if (job.kind == "audio") "صوت" else "فيديو"
             val state = when (job.state) {
-                DownloadJob.State.QUEUED -> "في الانتظار"
+                DownloadJob.State.QUEUED -> if (job.percent > 0) "في الانتظار (سيكمل من ${job.percent}٪)" else "في الانتظار"
                 DownloadJob.State.RUNNING -> "جاري التنزيل: ${job.percent}٪"
+                DownloadJob.State.PAUSED -> "متوقف مؤقتاً عند ${job.percent}٪"
                 DownloadJob.State.DONE -> "اكتمل وحُفظ في الهاتف"
-                DownloadJob.State.FAILED -> job.message
+                DownloadJob.State.FAILED -> "${job.message} (يكمل من ${job.percent}٪ عند الاستئناف)"
                 DownloadJob.State.CANCELED -> "أُلغي"
             }
             box.addView(text("$kindLabel · $state", 12, soft, false).apply { setPadding(0, dp(4), 0, 0) })
-            if (job.state == DownloadJob.State.RUNNING) {
+            if (job.state != DownloadJob.State.DONE && (job.state == DownloadJob.State.RUNNING || job.percent > 0)) {
                 box.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-                    max = 100; progress = job.percent; isIndeterminate = job.percent == 0
-                    progressTintList = android.content.res.ColorStateList.valueOf(accent)
+                    max = 100; progress = job.percent; isIndeterminate = job.state == DownloadJob.State.RUNNING && job.percent == 0
+                    progressTintList = android.content.res.ColorStateList.valueOf(if (job.active) accent else soft)
                 }, LinearLayout.LayoutParams(-1, dp(14)).apply { topMargin = dp(8) })
             }
-            if (job.active) {
-                box.addView(button("إلغاء", false) {
-                    ContextCompat.startForegroundService(this, Intent(this, DownloadService::class.java)
-                        .setAction(DownloadService.ACTION_CANCEL).putExtra(DownloadService.EXTRA_ID, job.id))
-                }, LinearLayout.LayoutParams(-1, dp(40)).apply { topMargin = dp(10) })
+            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(10), 0, 0) }
+            fun action(label: String, primary: Boolean, act: String) = actions.addView(
+                button(label, primary) { DownloadService.control(this, act, job.id) },
+                LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(7) })
+            when {
+                job.active -> { action("إيقاف مؤقت", false, DownloadService.ACTION_PAUSE); action("إلغاء", false, DownloadService.ACTION_CANCEL) }
+                job.resumable -> { action("استئناف", true, DownloadService.ACTION_RESUME); action("حذف", false, DownloadService.ACTION_CANCEL) }
             }
+            if (actions.childCount > 0) box.addView(actions)
             list.addView(box, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
         }
     }

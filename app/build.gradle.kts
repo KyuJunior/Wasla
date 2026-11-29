@@ -18,8 +18,8 @@ android {
         applicationId = "com.wasla.media"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.6"
+        versionCode = 8
+        versionName = "1.7"
         // 64-bit ARM only: the bundled Python/FFmpeg are ~50 MB per ABI. Drops 32-bit phones and x86 emulators.
         ndk { abiFilters += listOf("arm64-v8a") }
     }
