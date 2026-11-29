@@ -36,7 +36,10 @@ class MainActivity : Activity() {
     private var kind = "video"
     private var tab = "download"
     private var foundTitle = "مقطع جديد"
-    private var foundUrl = "" // the URL foundTitle belongs to
+    private var foundUrl = "" // the URL foundTitle/foundArtist/foundGenre belong to
+    private var foundArtist = ""
+    private var foundGenre = ""
+    private var groupBy = "none" // audio tab: none, artist, genre
     private var draftUrl = ""
     private var updateChecked = false
     private var queueTab: TextView? = null
@@ -86,6 +89,19 @@ class MainActivity : Activity() {
         tab = target
         makeUi()
     }
+
+    @Deprecated("Plain Activity; no AndroidX result API here")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val tree = data?.data
+        if (requestCode != PICK_FOLDER || resultCode != RESULT_OK || tree == null) return
+        saveDraft()
+        runCatching { SaveLocation.set(this, tree) }
+            .onSuccess { makeUi(); status.text = "سيُحفظ الفيديو في ${SaveLocation.VIDEO_DIR} والصوت في ${SaveLocation.AUDIO_DIR} داخل المجلد المختار" }
+            .onFailure { status.text = "تعذّر استخدام هذا المجلد، اختر مجلداً آخر" }
+    }
+
+    private companion object { const val PICK_FOLDER = 3 }
 
     private fun queueLabel() = Downloads.activeCount().let { if (it > 0) "قيد التنزيل ($it)" else "قيد التنزيل" }
 
@@ -208,6 +224,19 @@ class MainActivity : Activity() {
         status = text("جاهز للتنزيل", 14, soft, false).apply { setPadding(0, dp(15), 0, 0) }
         root.addView(status)
         root.addView(space(28))
+        root.addView(text("مكان الحفظ", 18, Color.WHITE, true))
+        root.addView(text(SaveLocation.label(this), 13, soft, false).apply { setPadding(0, dp(5), 0, dp(10)) })
+        val saveRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        saveRow.addView(button("تغيير مكان الحفظ", false) {
+            runCatching { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_FOLDER) }
+                .onFailure { status.text = "لا يوجد تطبيق ملفات لاختيار المجلد" }
+        }, LinearLayout.LayoutParams(0, dp(44), 1f))
+        if (SaveLocation.tree(this) != null) {
+            saveRow.addView(button("الافتراضي", false) { saveDraft(); SaveLocation.clear(this); makeUi() },
+                LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginStart = dp(8) })
+        }
+        root.addView(saveRow)
+        root.addView(space(28))
         root.addView(text("آخر الملفات", 18, Color.WHITE, true))
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(list)
@@ -263,8 +292,16 @@ class MainActivity : Activity() {
 
     private fun renderShelf() {
         root.addView(text(if (tab == "audio") "مكتبتي الصوتية" else "مكتبة الفيديو", 23, Color.WHITE, true))
-        root.addView(text(if (tab == "audio") "رتّب المقاطع بالسهمين وشغّلها بالترتيب." else "شاهد المقاطع المحفوظة بدون اتصال.", 14, soft, false)
-            .apply { setPadding(0, dp(8), 0, dp(20)) })
+        root.addView(text(if (tab == "audio") "رتّب المقاطع بالسهمين وشغّلها بالترتيب، أو قسّمها حسب المغني أو النوع." else "شاهد المقاطع المحفوظة بدون اتصال.", 14, soft, false)
+            .apply { setPadding(0, dp(8), 0, dp(14)) })
+        if (tab == "audio") {
+            val groups = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(6)) }
+            listOf("none" to "الكل", "artist" to "حسب المغني", "genre" to "حسب النوع").forEach { (key, label) ->
+                groups.addView(button(label, key == groupBy) { groupBy = key; makeUi() }.apply { textSize = 13f },
+                    LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(6) })
+            }
+            root.addView(groups)
+        }
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(list)
         renderLibrary()
@@ -278,13 +315,26 @@ class MainActivity : Activity() {
             list.addView(text("لا توجد مقاطع محفوظة بعد", 14, soft, false).apply { setPadding(0, dp(20), 0, 0) })
             return
         }
-        items.forEach { item ->
+        val grouping = if (tab == "audio") groupBy else "none"
+        // Grouped view: sections sorted by name, library order kept inside each section.
+        val shown = if (grouping == "none") items else items.sortedBy { it.group(grouping).lowercase() }
+        var lastGroup: String? = null
+        shown.forEach { item ->
+            if (grouping != "none" && item.group(grouping) != lastGroup) {
+                lastGroup = item.group(grouping)
+                val count = items.count { it.group(grouping) == lastGroup }
+                list.addView(text("$lastGroup ($count)", 16, accent, true).apply { setPadding(0, dp(18), 0, 0) })
+            }
             val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = rounded(card); setPadding(dp(15), dp(13), dp(15), dp(13)) }
             box.addView(text(item.title, 15, Color.WHITE, true))
-            box.addView(text(if (item.kind == "audio") "مقطع صوتي" else "فيديو", 12, soft, false))
+            val details = if (item.kind == "audio") listOf("مقطع صوتي", item.artist, item.genre).filter { it.isNotEmpty() }.joinToString(" · ") else "فيديو"
+            box.addView(text(details, 12, soft, false))
             val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(10), 0, 0) }
-            actions.addView(button("تشغيل", true) { startActivity(Intent(this, PlayerActivity::class.java).putExtra("id", item.id)) }, LinearLayout.LayoutParams(0, dp(40), 2f).apply { marginEnd = dp(7) })
-            if (item.kind == "audio" && tab == "audio") {
+            actions.addView(button("تشغيل", true) {
+                // In a grouped view, play that singer's/genre's songs in a row.
+                startActivity(Intent(this, PlayerActivity::class.java).putExtra("id", item.id).putExtra("groupBy", grouping))
+            }, LinearLayout.LayoutParams(0, dp(40), 2f).apply { marginEnd = dp(7) })
+            if (item.kind == "audio" && tab == "audio" && grouping == "none") {
                 actions.addView(button("↑", false) { LibraryStore.move(this, item.id, -1); renderLibrary() }, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(7) })
                 actions.addView(button("↓", false) { LibraryStore.move(this, item.id, 1); renderLibrary() }, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(7) })
             }
@@ -304,10 +354,12 @@ class MainActivity : Activity() {
         Thread {
             try {
                 ExtractorSetup.ensureCurrent(this)
-                val info = YoutubeDL.getInstance().getInfo(url)
+                val meta = Metadata.fetch(url)
                 runOnUiThread {
                     foundUrl = url
-                    foundTitle = info.title ?: "مقطع جديد"
+                    foundTitle = meta.title
+                    foundArtist = meta.artist
+                    foundGenre = meta.genre
                     // Only show the title if the field still holds the URL we inspected.
                     if (validUrl(link.text.toString()) == url) {
                         titleView.text = foundTitle
@@ -326,6 +378,7 @@ class MainActivity : Activity() {
         val selected = if (kind == "video") listOf("best", "1080", "720", "480", "360")[quality.selectedItemPosition] else listOf("192", "128", "64")[quality.selectedItemPosition]
         val command = Intent(this, DownloadService::class.java).putExtra("url", url)
             .putExtra("kind", kind).putExtra("quality", selected).putExtra("title", foundTitle)
+            .putExtra("artist", foundArtist).putExtra("genre", foundGenre)
         try {
             // Android 8-9 need this to save into the public Music/Movies folders.
             if (Build.VERSION.SDK_INT < 29 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {

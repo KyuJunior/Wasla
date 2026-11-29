@@ -18,8 +18,8 @@ android {
         applicationId = "com.wasla.media"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 7
+        versionName = "1.6"
         // 64-bit ARM only: the bundled Python/FFmpeg are ~50 MB per ABI. Drops 32-bit phones and x86 emulators.
         ndk { abiFilters += listOf("arm64-v8a") }
     }
@@ -56,5 +56,7 @@ dependencies {
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
     // Applies baseline profiles (ours + Media3's) on sideloaded installs, not just Play installs.
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
+    implementation("androidx.documentfile:documentfile:1.0.1")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303") // real org.json for unit tests (Android's is a stub)
 }

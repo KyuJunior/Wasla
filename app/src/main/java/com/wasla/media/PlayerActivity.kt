@@ -24,7 +24,9 @@ class PlayerActivity : Activity() {
         val all = LibraryStore.all(this)
         val id = intent.getStringExtra("id")
         val selected = all.find { it.id == id } ?: run { finish(); return }
-        val queue = if (selected.kind == "audio") all.filter { it.kind == "audio" } else listOf(selected)
+        val groupBy = intent.getStringExtra("groupBy") ?: "none"
+        val queue = if (selected.kind == "audio")
+            all.filter { it.kind == "audio" && it.group(groupBy) == selected.group(groupBy) } else listOf(selected)
         val start = queue.indexOfFirst { it.id == selected.id }.coerceAtLeast(0)
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL

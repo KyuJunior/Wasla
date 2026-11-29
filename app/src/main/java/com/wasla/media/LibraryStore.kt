@@ -2,7 +2,7 @@ package com.wasla.media
 
 import android.content.Context
 import android.net.Uri
-import android.provider.BaseColumns
+import android.provider.DocumentsContract
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -11,22 +11,34 @@ import java.io.File
  * location: a content:// URI (MediaStore, Android 10+), a file:// URI (public folder, Android 8-9),
  * or a bare file name inside [LibraryStore.mediaDir] (entries saved before 1.4, or storage permission denied).
  */
-data class SavedMedia(val id: String, val title: String, val kind: String, val location: String) {
+data class SavedMedia(val id: String, val title: String, val kind: String, val location: String,
+                      val artist: String = "", val genre: String = "") {
+    /** Group label for the audio tab: "artist" or "genre". */
+    fun group(by: String): String = when (by) {
+        "artist" -> artist.ifEmpty { Metadata.UNKNOWN_ARTIST }
+        "genre" -> genre.ifEmpty { Metadata.UNKNOWN_GENRE }
+        else -> ""
+    }
+
     fun uri(context: Context): Uri =
         if ("://" in location) Uri.parse(location) else Uri.fromFile(File(LibraryStore.mediaDir(context), location))
 
     fun exists(context: Context): Boolean {
         val uri = uri(context)
         if (uri.scheme == "file") return File(uri.path ?: return false).isFile
+        // Null projection: works for both MediaStore and document (picked folder) URIs.
         return runCatching {
-            context.contentResolver.query(uri, arrayOf(BaseColumns._ID), null, null, null)?.use { it.count > 0 } ?: false
+            context.contentResolver.query(uri, null, null, null, null)?.use { it.count > 0 } ?: false
         }.getOrDefault(false)
     }
 
     fun delete(context: Context) {
         val uri = uri(context)
-        if (uri.scheme == "file") File(uri.path ?: return).delete()
-        else runCatching { context.contentResolver.delete(uri, null, null) }
+        when {
+            uri.scheme == "file" -> File(uri.path ?: return).delete()
+            DocumentsContract.isDocumentUri(context, uri) -> runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+            else -> runCatching { context.contentResolver.delete(uri, null, null) }
+        }
     }
 }
 
@@ -40,7 +52,8 @@ object LibraryStore {
             runCatching {
                 val item = raw.getJSONObject(n)
                 SavedMedia(item.getString("id"), item.getString("title"), item.getString("kind"),
-                    item.optString("location").ifEmpty { item.getString("fileName") })
+                    item.optString("location").ifEmpty { item.getString("fileName") },
+                    item.optString("artist"), item.optString("genre"))
             }.getOrNull()
         }.filter { it.exists(context) }.toMutableList()
     }
@@ -73,7 +86,8 @@ object LibraryStore {
         val array = JSONArray()
         items.forEach { item ->
             array.put(JSONObject().put("id", item.id).put("title", item.title)
-                .put("kind", item.kind).put("location", item.location))
+                .put("kind", item.kind).put("location", item.location)
+                .put("artist", item.artist).put("genre", item.genre))
         }
         val tmp = File(context.filesDir, "library.tmp")
         tmp.writeText(array.toString())

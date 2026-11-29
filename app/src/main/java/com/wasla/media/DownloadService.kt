@@ -25,7 +25,8 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
-class DownloadJob(val id: String, val url: String, val title: String, val kind: String, val quality: String) {
+class DownloadJob(val id: String, val url: String, val title: String, val kind: String, val quality: String,
+                  val artist: String = "", val genre: String = "") {
     enum class State { QUEUED, RUNNING, DONE, FAILED, CANCELED }
     @Volatile var state = State.QUEUED
     @Volatile var percent = 0
@@ -71,7 +72,9 @@ class DownloadService : Service() {
             val job = DownloadJob(UUID.randomUUID().toString(), url,
                 intent.getStringExtra("title") ?: "مقطع جديد",
                 intent.getStringExtra("kind") ?: "video",
-                intent.getStringExtra("quality") ?: "best")
+                intent.getStringExtra("quality") ?: "best",
+                intent.getStringExtra("artist").orEmpty(),
+                intent.getStringExtra("genre").orEmpty())
             Downloads.jobs.add(job)
             changed("أضيف إلى قائمة التنزيل: ${job.title}")
         }
@@ -122,6 +125,9 @@ class DownloadService : Service() {
                 request.addOption("-x")
                 request.addOption("--audio-format", "mp3")
                 request.addOption("--audio-quality", "${job.quality}K")
+                // ID3 tags (title, singer, genre) so music apps can sort by artist and genre too.
+                request.addOption("--parse-metadata", "%(artist,creator,uploader,channel|)s:(?P<meta_artist>.+)")
+                request.addOption("--embed-metadata")
             } else {
                 val limit = if (job.quality == "best") "" else "[height<=${job.quality}]"
                 request.addOption("-f", "bv*$limit+ba/b$limit")
@@ -142,7 +148,7 @@ class DownloadService : Service() {
             if (job.state == DownloadJob.State.CANCELED) error("canceled")
             if (!target.isFile) error("لم يُعثر على الملف بعد التنزيل")
             val location = publish(target, job)
-            LibraryStore.add(this, SavedMedia(job.id, job.title, job.kind, location))
+            LibraryStore.add(this, SavedMedia(job.id, job.title, job.kind, location, job.artist, job.genre))
             job.percent = 100
             job.state = DownloadJob.State.DONE
             changed("اكتمل التنزيل: ${job.title}", libraryChanged = true)
@@ -169,17 +175,29 @@ class DownloadService : Service() {
     /** Moves the finished file into the phone's Music/Wasla or Movies/Wasla folder; returns its library location. */
     private fun publish(temp: File, job: DownloadJob): String {
         val audio = job.kind == "audio"
-        val name = job.title.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().take(80).ifEmpty { "wasla" } +
+        val name = safeName(job.title) +
             if (audio) ".mp3" else ".mp4"
         val mime = if (audio) "audio/mpeg" else "video/mp4"
         val publicDir = if (audio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
+        // Songs go into one folder per singer: Music/Wasla/<singer>/ or <picked>/Audio/<singer>/.
+        val artistDir = if (audio) safeName(job.artist.ifEmpty { Metadata.UNKNOWN_ARTIST }) else null
+        SaveLocation.tree(this)?.let { tree ->
+            try {
+                val uri = SaveLocation.saveToTree(this, tree, temp, name, mime, audio, artistDir)
+                temp.delete()
+                return uri.toString()
+            } catch (e: Exception) {
+                // Picked folder unusable (deleted, SD card removed): fall back to the default folders below.
+                android.util.Log.w("Wasla", "custom save location failed", e)
+            }
+        }
         if (Build.VERSION.SDK_INT >= 29) {
             val collection = if (audio) MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                 else MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             val uri = contentResolver.insert(collection, ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "$publicDir/Wasla")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, listOfNotNull(publicDir, "Wasla", artistDir).joinToString("/"))
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }) ?: error("تعذّر حفظ الملف في الهاتف")
             try {
@@ -198,7 +216,7 @@ class DownloadService : Service() {
             return temp.name // shortcut: Android 8-9 without storage permission keeps the file in app storage
         }
         @Suppress("DEPRECATION")
-        val dir = File(Environment.getExternalStoragePublicDirectory(publicDir), "Wasla").apply { mkdirs() }
+        val dir = File(File(Environment.getExternalStoragePublicDirectory(publicDir), "Wasla"), artistDir ?: "").apply { mkdirs() }
         var dest = File(dir, name)
         var n = 1
         while (dest.exists()) dest = File(dir, "${name.substringBeforeLast('.')} (${n++}).${name.substringAfterLast('.')}")
@@ -207,6 +225,9 @@ class DownloadService : Service() {
         MediaScannerConnection.scanFile(this, arrayOf(dest.path), arrayOf(mime), null)
         return Uri.fromFile(dest).toString()
     }
+
+    private fun safeName(text: String) =
+        text.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.').take(80).ifEmpty { "wasla" }
 
     private fun changed(message: String?, libraryChanged: Boolean = false) {
         sendBroadcast(Intent(ACTION_STATUS).setPackage(packageName)
